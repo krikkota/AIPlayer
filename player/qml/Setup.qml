@@ -81,15 +81,17 @@ Rectangle {
                             Image { source: assetRoot+"icons/audio-lines.svg"; sourceSize: Qt.size(28,28); Layout.preferredWidth: 28; Layout.preferredHeight: 28 }
                             ColumnLayout {
                                 spacing: 4
-                                Text { textFormat: Text.PlainText; text: "GigaAM"; color: "#eeeef0"; font.family: "Onest"; font.pixelSize: 19; font.weight: Font.Medium }
-                                Text { textFormat: Text.PlainText; text: "Русская речь · локально · 225 МБ"; color: "#a1a1aa"; font.family: "Onest"; font.pixelSize: 12 }
+                                Text { textFormat: Text.PlainText; text: "GigaAM " + (overlay.config.asrVersion || "v4"); color: "#eeeef0"; font.family: "Onest"; font.pixelSize: 19; font.weight: Font.Medium }
+                                Text { textFormat: Text.PlainText; text: overlay.config.asrVersion === "v3" ? "Русская речь · локально" : "Русский и английский · локально"; color: "#a1a1aa"; font.family: "Onest"; font.pixelSize: 12 }
                             }
                             Item { Layout.fillWidth: true }
                             Image { visible: overlay.config.asrReady; source: assetRoot+"icons/check.svg"; sourceSize: Qt.size(20,20); Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
                         }
                         Text { textFormat: Text.PlainText;
-                            text: overlay.config.asrReady ? "Совместимая модель уже найдена. Можно переходить к следующему шагу."
-                                  : "Модель превращает речь в текст с временными метками. Загрузим её один раз или используем уже скачанную."
+                            text: overlay.config.asrVersion === "v3"
+                                  ? "Текущая модель готова к работе. Можно скачать GigaAM 4 для более точного распознавания и расшифровки английской речи."
+                                  : overlay.config.asrReady ? "Модель готова к работе."
+                                  : "Скачайте GigaAM 4 один раз, чтобы получать расшифровки с таймкодами."
                             color: "#b6b6bd"; font.family: "Onest"; font.pixelSize: 14; lineHeight: 1.5
                             wrapMode: Text.WordWrap; Layout.fillWidth: true
                         }
@@ -109,9 +111,17 @@ Rectangle {
                             }
                         }
                         RowLayout {
-                            visible: !overlay.config.asrReady && !overlay.config.asrChecking
+                            visible: overlay.config.asrVersion !== "v4" && !overlay.config.asrChecking
                             spacing: 10
-                            PButton { text: "Загрузить модель"; iconName: "download"; primary: true; enabled: !overlay.config.setupBusy; onClicked: bridge.downloadModel() }
+                            PButton {
+                                text: overlay.config.setupCanResume ? "Продолжить загрузку"
+                                    : (overlay.config.asrReady ? "Скачать GigaAM 4" : "Скачать модель")
+                                        + " · " + Math.round(overlay.config.setupTotal / 1e6) + " МБ"
+                                iconName: "download"
+                                primary: true
+                                enabled: !overlay.config.setupBusy
+                                onClicked: bridge.downloadModel()
+                            }
                             PButton { text: "Указать папку"; iconName: "folder-open"; enabled: !overlay.config.setupBusy; onClicked: bridge.chooseModelFolder() }
                         }
                         PButton { visible: overlay.config.setupBusy; text: "Отменить загрузку"; quiet: true; onClicked: bridge.cancelSetup() }

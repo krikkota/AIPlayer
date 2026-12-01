@@ -171,25 +171,24 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
                             Qt.NoButton, Qt.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
         QApplication.sendEvent(window, wheel)
         QTest.qWait(100)
-        assert pause.property("running") and not motion.property("running")
-        resume = window.findChild(QQuickItem, "transcriptFollowResume")
-        countdown = window.findChild(QQuickItem, "transcriptFollowCountdown")
-        button_width = resume.width()
-        assert countdown.opacity() == 0
+        assert not motion.property("running")
+        assert pause.property("running") or transcript.property("manualFollowPending")
+        ring = window.findChild(QQuickItem, "transcriptFollowRing")
+        auto_follow = window.findChild(QQuickItem, "transcriptFollowSwitch")
+        center = ring.mapToItem(auto_follow, QPointF(ring.width() / 2, ring.height() / 2))
+        assert center == QPointF(auto_follow.width() / 2, auto_follow.height() / 2)
+        assert ring.opacity() == 0
         QApplication.sendEvent(window, wheel)
         QTest.qWait(100)
-        assert countdown.opacity() == 0
-        for _ in range(20):
-            if countdown.opacity() > 0.95:
+        assert ring.opacity() == 0
+        for _ in range(36):
+            if ring.opacity() > 0.95:
                 break
             QTest.qWait(25)
-        assert countdown.opacity() > 0.95 and "4 с" in countdown.property("text")
-        assert resume.width() == button_width
-        for _ in range(30):
-            if "3 с" in countdown.property("text"):
-                break
-            QTest.qWait(50)
-        assert "3 с" in countdown.property("text")
+        assert ring.opacity() > 0.95 and 0.8 < ring.property("progress") < 1
+        remaining = ring.property("progress")
+        QTest.qWait(450)
+        assert 0 < ring.property("progress") < remaining
         controller.updatePosition(1)
         assert not motion.property("running")
         pause.setProperty("interval", 180)
@@ -198,16 +197,16 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
                 break
             QTest.qWait(40)
         assert not pause.property("running")
-        assert not resume.isVisible()
+        assert ring.opacity() < 0.05
         assert motion.property("duration") >= 420
         assert abs(transcript.property("contentY") - initial_scroll) < 1
 
-        window.setProperty("followText", False)
+        controller.setTranscriptAutoScroll(False)
         controller.updatePosition(35)
         QTest.qWait(100)
         assert abs(transcript.property("contentY") - initial_scroll) < 1
         controller.updatePosition(1)
-        window.setProperty("followText", True)
+        controller.setTranscriptAutoScroll(True)
         for name in ["transportMain", "transportOptions"]:
             group = window.findChild(QQuickItem, name)
             buttons = [item for item in group.childItems() if item.property("iconName") is not None]
@@ -260,7 +259,7 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
         assert controller.state["searchIndex"] == 1
         QTest.keyClick(window, Qt.Key_Return, Qt.ShiftModifier)
         assert controller.state["searchIndex"] == 0
-        window.setProperty("followText", False)
+        controller.setTranscriptAutoScroll(False)
         controller.navigateHit(-1)
         QTest.qWait(50)
         assert controller.state["searchIndex"] == 3 and seeks[-1] == 50000
@@ -396,7 +395,7 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
 
         # A distant return fades briefly before showing the current phrase.
         click("transcriptTab")
-        window.setProperty("followText", False)
+        controller.setTranscriptAutoScroll(False)
         controller._segments.extend(
             {"start": 100 + i * 2, "end": 101 + i * 2, "text": "Дальняя строка расшифровки."}
             for i in range(100)
@@ -404,10 +403,12 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
         controller.rebuild_rows()
         controller.updatePosition(1)
         controller.selectRow(len(controller._segments) - 1, False, seek=False)
+        field.setProperty("text", "")
+        QTest.qWait(60)
         distant_scroll = transcript.property("contentY")
         assert distant_scroll > 2 * transcript.height()
         transition = window.findChild(QObject, "transcriptFollowTransition")
-        window.setProperty("followText", True)
+        click("transcriptFollowSwitch")
         assert transition.property("running") and transcript.property("contentY") == distant_scroll
         QTest.qWait(450)
         assert not transition.property("running")
@@ -416,6 +417,57 @@ def test_search_field_arrows_keyboard_empty_and_partial_transcript(tmp_path, mon
                            if item.property("index") == controller.state["activeRow"])
         top = current_row.mapToItem(transcript, QPointF()).y()
         assert -1 <= top and top + current_row.height() <= transcript.height() + 1
+
+        # At a silent part of a paused recording, there may be no active row yet.
+        controller.updatePosition(0)
+        assert controller.state["activeRow"] == -1
+        assert controller.transcriptFollowIndex() == 0
+        pause.setProperty("interval", 4000)
+        click("transcriptNewPhrases")
+        QTest.qWait(370)
+        assert transcript.property("atYEnd") and pause.property("running")
+        assert controller.state["transcriptAutoScroll"]
+        assert not transcript.property("tailPinned")
+        # A wheel gesture at the very bottom still restarts the countdown.
+        QApplication.sendEvent(window, wheel)
+        for _ in range(45):
+            if ring.opacity() > 0.95:
+                break
+            QTest.qWait(25)
+        assert ring.opacity() > 0.95 and ring.property("progress") > 0.75
+        for _ in range(110):
+            if not pause.property("running") and transcript.property("atYBeginning"):
+                break
+            QTest.qWait(50)
+        assert transcript.property("atYBeginning") and not pause.property("running")
+
+        # The edge arrow pins new phrases only while GigaAM is running.
+        controller.update(operation="transcribe", busy=True, transcriptPartial=True)
+        click("transcriptNewPhrases")
+        QTest.qWait(370)
+        assert transcript.property("atYEnd") and transcript.property("tailPinned")
+        assert not pause.property("running")
+        for i in range(2):
+            controller._segments.append({"text": "Только что распознанная фраза.",
+                                         "start": 303 + i * 2, "end": 304 + i * 2})
+            controller.rebuild_rows(animate=True)
+            QTest.qWait(120)
+            assert transcript.property("atYEnd")
+        controller.update(operation="", busy=False, transcriptReady=True, transcriptPartial=False)
+        controller.updatePosition(1)
+        QTest.qWait(140)
+        assert transcript.property("atYEnd") and transcript.property("tailPinned")
+        controller.seekRequested.emit(1000)
+        QTest.qWait(450)
+        assert transcript.property("atYBeginning") and not transcript.property("tailPinned")
+
+        click("transcriptFollowSwitch")
+        controller.update(operation="transcribe", busy=True, transcriptPartial=True)
+        click("transcriptNewPhrases")
+        QTest.qWait(370)
+        assert transcript.property("atYEnd") and not transcript.property("tailPinned")
+        assert not pause.property("running")
+        assert Store(tmp_path).settings["transcript_auto_scroll"] is False
     finally:
         controller.shutdown()
         for root in engine.rootObjects():

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtMultimedia
+import AIPlayer.Transcript 1.0
 
 ApplicationWindow {
     id: root
@@ -23,7 +24,7 @@ ApplicationWindow {
     property var s: bridge.state
     property bool trimOpen: false
     property bool semantic: false
-    property bool followText: true
+    readonly property bool followPlayback: s.transcriptAutoScroll
     property bool videoOnly: false
     property bool previewing: false
     property int lastSpokenRow: -1
@@ -42,6 +43,14 @@ ApplicationWindow {
     function setClip(start,end) {
         clipStart=Math.max(0,Math.min(total-.1,start))
         clipEnd=Math.max(clipStart+.1,Math.min(total,end))
+    }
+    function seekPlayback(milliseconds) {
+        const wasPinned = transcript.tailPinned
+        if (wasPinned)
+            transcript.releaseTail()
+        player.setPosition(milliseconds)
+        if (wasPinned && root.followPlayback && !root.hasQuery)
+            Qt.callLater(transcript.resumeFollowing)
     }
     function togglePlayback() {
         if (!s.hasMedia) return
@@ -74,13 +83,9 @@ ApplicationWindow {
         if (root.semantic) bridge.navigateMeaning(direction)
         else bridge.navigateHit(direction)
     }
-    onFollowTextChanged: {
-        if (followText)
-            transcript.resumeFollowing()
-        else {
-            followPause.stop()
-            transcript.stopFollowingMotion()
-        }
+    onHasQueryChanged: if (hasQuery) {
+        transcript.stopFollowPause()
+        transcript.releaseTail()
     }
     Shortcut { sequence: "Ctrl+O"; enabled:!s.onboarding&&!s.settingsOpen; onActivated: bridge.openDialog() }
     Shortcut { sequence: "Meta+O"; enabled:!s.onboarding&&!s.settingsOpen; onActivated: bridge.openDialog() }
@@ -96,14 +101,14 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+,"; enabled:!s.onboarding; onActivated:bridge.settings() }
     Shortcut { sequence: "Meta+,"; enabled:!s.onboarding; onActivated:bridge.settings() }
     Shortcut { sequence: "Escape"; enabled:!meaning.settingsVisible && !volumePopup.visible && !speedMenu.visible && !transcriptMenu.visible && !trimStart.popupVisible && !trimEnd.popupVisible; onActivated: { if(s.onboarding) {if(s.setupBusy) bridge.cancelSetup();else bridge.finishSetup()} else if (videoOnly) root.toggleFullScreen(); else if(s.settingsOpen) bridge.closeSettings(); else if(s.busy) bridge.cancelOperation(); else root.closeTrim() } }
-    Shortcut { sequence: "Right"; enabled: root.playbackKeysAllowed; onActivated: player.setPosition(Math.min(player.duration,player.position+5000)) }
-    Shortcut { sequence: "Left"; enabled: root.playbackKeysAllowed; onActivated: player.setPosition(Math.max(0,player.position-5000)) }
+    Shortcut { sequence: "Right"; enabled: root.playbackKeysAllowed; onActivated: root.seekPlayback(Math.min(player.duration,player.position+5000)) }
+    Shortcut { sequence: "Left"; enabled: root.playbackKeysAllowed; onActivated: root.seekPlayback(Math.max(0,player.position-5000)) }
     Shortcut { sequence: "I"; enabled: root.playbackKeysAllowed && s.hasMedia; onActivated: {setClip(player.position/1000,Math.max(clipEnd,player.position/1000+5));trimOpen=true} }
     Shortcut { sequence: "O"; enabled: root.playbackKeysAllowed && s.hasMedia; onActivated: {setClip(Math.min(clipStart,player.position/1000-1),player.position/1000);trimOpen=true} }
 
     Connections {
         target: bridge
-        function onSeekRequested(milliseconds) { player.setPosition(milliseconds) }
+        function onSeekRequested(milliseconds) { root.seekPlayback(milliseconds) }
         function onClipRequested(start,end) { root.setClip(start,end);root.trimOpen=true }
         function onRowRevealRequested(index) { if (!root.semantic) transcript.revealRow(index) }
         function onChanged() {
@@ -120,7 +125,8 @@ ApplicationWindow {
         }
         function onPlaybackStateChanged() { if(player.playbackState!==MediaPlayer.PlayingState) root.previewing=false }
         function onSourceChanged() {
-            followPause.stop()
+            transcript.stopFollowPause()
+            transcript.tailPinned = false
             transcript.stopFollowingMotion()
             root.lastSpokenRow = -1
             root.trimOpen=false;root.previewing=false;root.clipStart=0;root.clipEnd=60
@@ -152,6 +158,51 @@ ApplicationWindow {
                 }
             }
             PButton { text: "Открыть файл"; iconName: "folder-open"; hint: "Открыть видео или аудио"; onClicked: bridge.openDialog() }
+        }
+        Rectangle {
+            objectName: "speechUpgradeNotice"
+            visible: !root.videoOnly && !s.onboarding && !s.settingsOpen
+                     && !s.asrChecking && s.asrVersion === "v3" && !s.gigaamV4OfferDismissed
+            Layout.fillWidth: true
+            Layout.leftMargin: 24
+            Layout.rightMargin: 24
+            Layout.bottomMargin: 12
+            implicitHeight: upgradeRow.implicitHeight + 24
+            radius: 12
+            color: "#22202a"
+            border.color: "#373240"
+            RowLayout {
+                id: upgradeRow
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 12
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 3
+                    Text {
+                        text: "Доступна новая модель для расшифровки"
+                        color: "#eeeaf4"; font.family: "Onest"; font.pixelSize: 14; font.weight: Font.Medium
+                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
+                    Text {
+                        text: "GigaAM 4 точнее распознаёт речь и поддерживает английский."
+                        color: "#c5bdcf"; font.family: "Onest"; font.pixelSize: 12
+                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
+                }
+                PButton {
+                    objectName: "keepSpeechModel"
+                    text: "Оставить как есть"; quiet: true
+                    onClicked: bridge.dismissSpeechUpgrade()
+                }
+                PButton {
+                    objectName: "upgradeSpeechModel"
+                    text: s.setupCanResume ? "Продолжить загрузку"
+                          : "Скачать · " + Math.round(s.setupTotal / 1e6) + " МБ"
+                    iconName: "download"; primary: true
+                    onClicked: bridge.upgradeSpeechModel()
+                }
+            }
         }
         Rectangle {
             visible: s.error.length>0
@@ -197,7 +248,7 @@ ApplicationWindow {
                             anchors.centerIn: parent;width: parent.width*.78;spacing: 18
                             Image { source: assetRoot+"icons/audio-lines.svg"; sourceSize: Qt.size(32,32);Layout.alignment: Qt.AlignHCenter;Layout.preferredWidth: 32;Layout.preferredHeight: 32;opacity: .7 }
                             Text { textFormat: Text.PlainText; text:s.title;color:"#eeeef0";font.family:"Onest";font.pixelSize:20;font.weight:Font.Medium;Layout.fillWidth:true;horizontalAlignment:Text.AlignHCenter;wrapMode:Text.WordWrap }
-                            Waveform { Layout.fillWidth:true;implicitHeight:110;peaks:bridge.waveform;duration:root.total;position:player.position/1000;viewEnd:root.total;onSeek:seconds=>player.setPosition(seconds*1000) }
+                            Waveform { Layout.fillWidth:true;implicitHeight:110;peaks:bridge.waveform;duration:root.total;position:player.position/1000;viewEnd:root.total;onSeek:seconds=>root.seekPlayback(seconds*1000) }
                         }
                         Button {
                             id:emptyMedia
@@ -227,7 +278,7 @@ ApplicationWindow {
                         id: seek;Layout.fillWidth:true;implicitHeight:12
                         from:0;to:Math.max(1,player.duration);value:player.position
                         enabled:s.hasMedia && player.seekable
-                        onMoved: player.setPosition(value)
+                        onMoved: root.seekPlayback(value)
                         Accessible.name:"Позиция воспроизведения"
                         background: Rectangle {
                             x:seek.leftPadding;y:seek.topPadding+seek.availableHeight/2-height/2
@@ -241,9 +292,9 @@ ApplicationWindow {
                         Text { textFormat: Text.PlainText; anchors.left:parent.left;anchors.verticalCenter:parent.verticalCenter;text:bridge.formatTime(player.position/1000)+" / "+bridge.formatTime(root.total);color:"#b6b6bd";font.family:"Onest";font.pixelSize:12 }
                         Row {
                             objectName:"transportMain";anchors.centerIn:parent;spacing:mediaPane.width<650?6:10
-                            PButton { anchors.verticalCenter:parent.verticalCenter;iconName:"rewind-10";iconSize:22;width:mediaPane.width<650?32:42;hint:"Назад на 10 секунд";quiet:true;enabled:s.hasMedia;onClicked:player.setPosition(Math.max(0,player.position-10000)) }
+                            PButton { anchors.verticalCenter:parent.verticalCenter;iconName:"rewind-10";iconSize:22;width:mediaPane.width<650?32:42;hint:"Назад на 10 секунд";quiet:true;enabled:s.hasMedia;onClicked:root.seekPlayback(Math.max(0,player.position-10000)) }
                             PButton { objectName:"playPause";circular:true;iconName:player.playbackState===MediaPlayer.PlayingState?"pause-filled":"play-filled";hint:player.playbackState===MediaPlayer.PlayingState?"Пауза · Пробел":"Воспроизвести · Пробел";width:44;height:44;iconSize:20;enabled:s.hasMedia;onClicked:root.togglePlayback() }
-                            PButton { anchors.verticalCenter:parent.verticalCenter;iconName:"forward-10";iconSize:22;width:mediaPane.width<650?32:42;hint:"Вперёд на 10 секунд";quiet:true;enabled:s.hasMedia;onClicked:player.setPosition(Math.min(player.duration,player.position+10000)) }
+                            PButton { anchors.verticalCenter:parent.verticalCenter;iconName:"forward-10";iconSize:22;width:mediaPane.width<650?32:42;hint:"Вперёд на 10 секунд";quiet:true;enabled:s.hasMedia;onClicked:root.seekPlayback(Math.min(player.duration,player.position+10000)) }
                         }
                         Row {
                             objectName:"transportOptions";anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter;spacing:4
@@ -305,7 +356,7 @@ ApplicationWindow {
                             peaks:bridge.waveform;duration:root.total;position:player.position/1000
                             viewStart:root.viewStart;viewEnd:root.viewStart+root.viewSpan
                             selectionStart:root.clipStart;selectionEnd:root.clipEnd;editable:true
-                            onSeek:seconds=>player.setPosition(seconds*1000)
+                            onSeek:seconds=>root.seekPlayback(seconds*1000)
                             onSelectionEdited:(start,end)=>root.setClip(start,end)
                         }
                         RowLayout{
@@ -317,7 +368,7 @@ ApplicationWindow {
                                 Text{ textFormat: Text.PlainText;text:trimStart.displayTime(root.clipLength);color:"#b6b6bd";font.family:"Onest";font.pixelSize:12;Layout.bottomMargin:8}
                             }
                             Item{Layout.fillWidth:true}
-                            PButton{objectName:"clipPreview";text:mediaPane.width>=750?"Предпросмотр":"";iconName:root.previewing?"pause":"play";hint:root.previewing?"Остановить предпросмотр":"Предпросмотр фрагмента";enabled:root.clipLength>0;onClicked:{if(root.previewing){player.pause();root.previewing=false}else{player.setPosition(root.clipStart*1000);player.play();root.previewing=true}}}
+                            PButton{objectName:"clipPreview";text:mediaPane.width>=750?"Предпросмотр":"";iconName:root.previewing?"pause":"play";hint:root.previewing?"Остановить предпросмотр":"Предпросмотр фрагмента";enabled:root.clipLength>0;onClicked:{if(root.previewing){player.pause();root.previewing=false}else{root.seekPlayback(root.clipStart*1000);player.play();root.previewing=true}}}
                             PButton{objectName:"saveClip";text:mediaPane.width>=750?"Сохранить фрагмент":"Сохранить";iconName:"arrow-right";primary:true;enabled:!s.busy && root.clipLength>0;hint:"Сохранить выделенный фрагмент";onClicked:bridge.exportClip(root.clipStart,root.clipEnd,player.hasVideo)}
                         }
                     }
@@ -379,9 +430,9 @@ ApplicationWindow {
                         Text {
                             textFormat: Text.PlainText
                             text: s.satRefining ? "Уточняем границы фраз…" : s.operation === "transcribe"
-                                ? (s.transcriptPartial ? "Русский · Распознаём…" : "Русский · Подготовка…")
+                                ? (s.transcriptPartial ? "Распознаём речь…" : "Подготовка…")
                                 : s.transcriptReady
-                                  ? (transcript.count > 0 ? "Русский · Готово" : "Речь не обнаружена")
+                                  ? (transcript.count > 0 ? "Расшифровка готова" : "Речь не обнаружена")
                                   : s.transcriptPartial ? "Неполная расшифровка" : "Появится после распознавания"
                             color: "#a1a1aa"; font.family: "Onest"; font.pixelSize: 12
                             Layout.fillWidth: true
@@ -420,14 +471,124 @@ ApplicationWindow {
                         visible: !root.semantic
                         Layout.fillWidth:true;Layout.fillHeight:true
                         clip:true;spacing:6
+                        bottomMargin: contentHeight > height - toolbarClearance ? toolbarClearance : 0
                         model:bridge.transcriptModel
                         cacheBuffer: height
                         readonly property bool manuallyScrolling: moving || transcriptBar.pressed
-                        property double followDeadline: 0
-                        property int followSecondsLeft: 0
+                        property real followRemaining: 0
                         property bool showFollowCountdown: false
+                        property bool manualFollowPending: false
+                        property bool edgeFollowPending: false
+                        readonly property real toolbarClearance: count > 0 ? transcriptToolbar.height + 20 : 0
+                        readonly property real scrollExtent: Math.max(0, contentHeight + bottomMargin - height)
+                        readonly property bool canPauseFollowing: root.followPlayback && visible
+                            && !root.hasQuery && count > 0 && hasOverflow
+                        property bool tailPinned: false
+                        readonly property bool hasOverflow: scrollExtent > 3
+                        readonly property bool canPin: root.followPlayback && s.operation === "transcribe"
+                        readonly property bool edgePointsUp: atTranscriptBottom && (hasOverflow || tailPinned)
+                        property bool edgeToTop: false
+                        readonly property bool atTranscriptBottom: atYEnd || tailDistance <= 3
+                        readonly property real tailDistance: Math.max(0, originY + scrollExtent - contentY)
+                        onContentHeightChanged: if (tailPinned) Qt.callLater(transcript.syncPinnedTail)
+                        onHeightChanged: if (tailPinned) Qt.callLater(transcript.syncPinnedTail)
+
+                        function releaseTail() {
+                            tailPinned = false
+                            stopTailMotion()
+                        }
+
+                        function syncPinnedTail() {
+                            if (tailPinned && root.followPlayback && visible && !root.hasQuery && !tailMotion.running
+                                    && !tailTransition.running && !atTranscriptBottom) {
+                                positionAtTranscriptEnd()
+                            }
+                        }
+
+                        function stopTailMotion() {
+                            edgeFollowPending = false
+                            tailMotion.stop()
+                            if (tailTransition.running) {
+                                tailTransition.stop()
+                                contentItem.opacity = 1
+                            }
+                        }
+
+                        function positionAtTranscriptEnd() {
+                            positionViewAtEnd()
+                            forceLayout()
+                            contentY = originY + scrollExtent
+                        }
+
+                        function positionAtEdge() {
+                            if (edgeToTop)
+                                positionViewAtBeginning()
+                            else
+                                positionAtTranscriptEnd()
+                        }
+
+                        function finishEdgeMove() {
+                            positionAtEdge()
+                            if (edgeFollowPending) {
+                                edgeFollowPending = false
+                                if (canPauseFollowing)
+                                    restartFollowDelay()
+                            }
+                        }
+
+                        function moveToEdge(toTop, pauseAfter = false) {
+                            if (!visible || root.hasQuery || count === 0)
+                                return
+                            stopFollowingMotion()
+                            edgeFollowPending = pauseAfter
+                            edgeToTop = toTop
+                            forceLayout()
+                            const target = originY + (toTop ? 0 : scrollExtent)
+                            const distance = Math.abs(target - contentY)
+                            if (distance < 1) {
+                                finishEdgeMove()
+                                return
+                            }
+                            if (distance > height * 1.5) {
+                                tailTransition.start()
+                                return
+                            }
+                            tailMotion.from = contentY
+                            tailMotion.to = target
+                            tailMotion.duration = Math.min(390, 175 + distance * .35)
+                            tailMotion.start()
+                        }
+
+                        function configureScrolling(enabled) {
+                            stopFollowPause()
+                            cancelFlick()
+                            tailPinned = false
+                            stopFollowingMotion()
+                            bridge.setTranscriptAutoScroll(enabled)
+                            if (enabled)
+                                resumeFollowing()
+                        }
+
+                        function navigateToTranscriptEdge() {
+                            if (tailMotion.running || tailTransition.running)
+                                return
+                            const toTop = edgePointsUp
+                            cancelFlick()
+                            stopFollowPause()
+                            tailPinned = !toTop && canPin
+                            moveToEdge(toTop, canPauseFollowing && !tailPinned)
+                        }
+
+                        Connections {
+                            target: bridge.transcriptModel
+                            function onModelReset() {
+                                if (transcript.tailPinned)
+                                    Qt.callLater(transcript.syncPinnedTail)
+                            }
+                        }
 
                         function stopFollowingMotion() {
+                            stopTailMotion()
                             followMotion.stop()
                             if (followTransition.running) {
                                 followTransition.stop()
@@ -436,40 +597,54 @@ ApplicationWindow {
                         }
 
                         function revealRow(index) {
+                            tailPinned = false
                             stopFollowingMotion()
                             forceLayout()
                             positionViewAtIndex(index, ListView.Contain)
                         }
 
+                        function stopFollowPause() {
+                            manualFollowPending = false
+                            followPause.stop()
+                        }
+
                         function pauseForManualScroll() {
+                            tailPinned = false
                             stopFollowingMotion()
-                            if (root.followText)
+                            if (!canPauseFollowing)
+                                return
+                            if (manuallyScrolling) {
+                                stopFollowPause()
+                                manualFollowPending = true
+                            } else {
                                 restartFollowDelay()
+                            }
                         }
 
                         function restartFollowDelay() {
-                            followDeadline = Date.now() + followPause.interval
+                            manualFollowPending = false
+                            countdownMotion.stop()
+                            followRemaining = 1
                             showFollowCountdown = false
-                            countdownReveal.restart()
                             followPause.restart()
-                        }
-
-                        function updateFollowCountdown() {
-                            followSecondsLeft = Math.max(1, Math.ceil((followDeadline - Date.now()) / 1000))
+                            countdownReveal.restart()
+                            countdownMotion.start()
                         }
 
                         function resumeFollowing() {
-                            followPause.stop()
+                            stopFollowPause()
                             if (manuallyScrolling) {
                                 pauseForManualScroll()
                                 return
                             }
-                            followRow(root.lastSpokenRow, true)
+                            followRow(bridge.transcriptFollowIndex(), true)
                         }
 
                         function followRow(index, returning) {
-                            if (!root.followText || followPause.running || manuallyScrolling
+                            if (tailPinned || !root.followPlayback || followPause.running || manuallyScrolling || root.hasQuery
                                     || followTransition.running || !visible || index < 0 || index >= count)
+                                return
+                            if (tailMotion.running || tailTransition.running)
                                 return
 
                             const item = itemAtIndex(index)
@@ -485,10 +660,10 @@ ApplicationWindow {
                             const readingInset = Math.min(height * 0.28, Math.max(0, height - item.height - 12))
                             const top = item.y - contentY
                             const bottom = top + item.height
-                            if (top >= 0 && bottom <= height * 0.76)
+                            if (top >= 0 && bottom <= Math.min(height * .76, height - toolbarClearance))
                                 return
                             const minimum = originY
-                            const maximum = minimum + Math.max(0, contentHeight - height)
+                            const maximum = minimum + scrollExtent
                             const target = Math.max(minimum, Math.min(maximum, item.y - readingInset))
                             const distance = Math.abs(target - contentY)
                             if (distance < 1 || (followMotion.running && Math.abs(target - followMotion.to) < 1))
@@ -503,9 +678,17 @@ ApplicationWindow {
                             followMotion.start()
                         }
 
-                        onMovementStarted: pauseForManualScroll()
-                        onMovementEnded: if (followPause.running) restartFollowDelay()
-                        onVisibleChanged: if (!visible) stopFollowingMotion()
+                        onManuallyScrollingChanged: {
+                            if (manuallyScrolling)
+                                pauseForManualScroll()
+                            else if (manualFollowPending && canPauseFollowing)
+                                restartFollowDelay()
+                        }
+                        onVisibleChanged: if (!visible) {
+                            stopFollowPause()
+                            tailPinned = false
+                            stopFollowingMotion()
+                        }
                         Keys.onPressed: event => {
                             if ([Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End].includes(event.key))
                                 transcript.pauseForManualScroll()
@@ -519,27 +702,31 @@ ApplicationWindow {
                         ScrollBar.vertical: ScrollBar {
                             id: transcriptBar
                             policy: ScrollBar.AsNeeded
-                            onPressedChanged: transcript.pauseForManualScroll()
+                            objectName: "transcriptScrollBar"
                         }
                         Timer {
                             id: followPause
                             objectName: "transcriptFollowPause"
                             interval: 4000
+                            onRunningChanged: if (!running) {
+                                countdownReveal.stop()
+                                countdownMotion.stop()
+                                transcript.showFollowCountdown = false
+                            }
                             onTriggered: transcript.resumeFollowing()
                         }
                         Timer {
                             id: countdownReveal
                             interval: 220
-                            onTriggered: {
-                                transcript.updateFollowCountdown()
-                                transcript.showFollowCountdown = followPause.running && !transcript.manuallyScrolling
-                            }
+                            onTriggered: transcript.showFollowCountdown = followPause.running && !transcript.manuallyScrolling
                         }
-                        Timer {
-                            interval: 100
-                            repeat: true
-                            running: followPause.running && transcript.showFollowCountdown && !transcript.manuallyScrolling
-                            onTriggered: transcript.updateFollowCountdown()
+                        NumberAnimation {
+                            id: countdownMotion
+                            target: transcript
+                            property: "followRemaining"
+                            from: 1
+                            to: 0
+                            duration: followPause.interval
                         }
                         NumberAnimation {
                             id: followMotion
@@ -547,6 +734,27 @@ ApplicationWindow {
                             target: transcript
                             property: "contentY"
                             easing.type: Easing.OutCubic
+                        }
+                        NumberAnimation {
+                            id: tailMotion
+                            objectName: "transcriptTailMotion"
+                            target: transcript
+                            property: "contentY"
+                            easing.type: Easing.OutCubic
+                            onFinished: transcript.finishEdgeMove()
+                        }
+                        SequentialAnimation {
+                            id: tailTransition
+                            onFinished: transcript.finishEdgeMove()
+                            NumberAnimation {
+                                target: transcript.contentItem; property: "opacity"; to: 0
+                                duration: 110; easing.type: Easing.InCubic
+                            }
+                            ScriptAction { script: transcript.positionAtEdge() }
+                            NumberAnimation {
+                                target: transcript.contentItem; property: "opacity"; to: 1
+                                duration: 170; easing.type: Easing.OutCubic
+                            }
                         }
                         SequentialAnimation {
                             id: followTransition
@@ -557,7 +765,7 @@ ApplicationWindow {
                             }
                             ScriptAction {
                                 script: {
-                                    const index = root.lastSpokenRow
+                                    const index = bridge.transcriptFollowIndex()
                                     transcript.forceLayout()
                                     if (index === 0)
                                         transcript.positionViewAtBeginning()
@@ -585,7 +793,53 @@ ApplicationWindow {
                             contentItem:RowLayout{
                                 id:rowContent;spacing:12
                                 Text{ textFormat: Text.PlainText;text:row.record.time;color:row.current||row.record.match?"#c8bfef":"#a1a1aa";font.family:"Onest";font.pixelSize:12;Layout.alignment:Qt.AlignTop;Layout.preferredWidth:42;Layout.topMargin:2}
-                                Text{text:row.record.richText;textFormat:Text.RichText;color:"#eeeef0";font.family:"Onest";font.pixelSize:14;lineHeight:1.38;wrapMode:Text.WordWrap;Layout.fillWidth:true}
+                                Item {
+                                    Layout.fillWidth: true
+                                    implicitHeight: rowText.implicitHeight
+
+                                    Text {
+                                        id: rowText
+                                        anchors.fill: parent
+                                        text: row.record.richText
+                                        textFormat: Text.RichText
+                                        color: "#eeeef0"
+                                        font.family: "Onest"
+                                        font.pixelSize: 14
+                                        lineHeight: 1.38
+                                        wrapMode: Text.WordWrap
+                                        opacity: ink.visible ? ink.reveal : 1
+                                    }
+
+                                    TranscriptInk {
+                                        id: ink
+                                        anchors.fill: parent
+                                        readonly property var motion: !root.hasQuery
+                                            ? bridge.transcriptModel.typingRows[String(row.index)] : null
+                                        readonly property real time: motion ? bridge.transcriptModel.typingFrame : 0
+                                        readonly property real fadeAt: motion ? bridge.transcriptModel.typingFadeAt : 0
+                                        readonly property bool quick: !!motion && bridge.transcriptModel.typingQuickReveal
+                                        readonly property real paintTime: quick ? Math.min(time, fadeAt) : time
+                                        readonly property real reveal: quick
+                                            ? Math.max(0, Math.min(1, (time - fadeAt) / 220)) : 0
+                                        visible: !!motion && (motion.last || paintTime < motion.end + 300)
+                                        opacity: 1 - reveal
+                                        text: visible ? row.record.text : ""
+                                        frame: {
+                                            if (!motion || !visible) return {}
+                                            const appear = Math.max(0, Math.min(1, (time - motion.start) / 75))
+                                            const remaining = motion.last
+                                                ? (fadeAt ? (fadeAt + 220 - time) / 220 : 1)
+                                                : (motion.end - time) / 85
+                                            const fade = Math.max(0, Math.min(1, remaining))
+                                            return {
+                                                prefix: motion.prefix,
+                                                elapsed: paintTime - motion.start,
+                                                duration: motion.end - motion.start,
+                                                caret: .94 * appear * fade * fade * (3 - 2 * fade)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             onClicked:bridge.selectRowFromPointer(index)
                         }
@@ -598,81 +852,32 @@ ApplicationWindow {
                             PButton{visible:s.hasMedia&&!s.busy;text:s.asrReady?"Распознать речь":"Настроить распознавание";onClicked:s.asrReady?bridge.transcribe():bridge.settings();Layout.alignment:Qt.AlignHCenter}
                         }
                     }
-                    RowLayout{
-                        visible: !root.semantic
-                        Layout.fillWidth:true;spacing:6
-                        Switch{
-                            id:follow;checked:root.followText;onToggled:root.followText=checked
-                            objectName:"transcriptFollowSwitch"
-                            Accessible.name:"Следовать за воспроизведением"
-                            implicitWidth:36;implicitHeight:24
-                            indicator:Rectangle{
-                                width:34;height:20;radius:10;y:2;color:follow.checked?"#8c75bb":"#343437"
-                                Rectangle{x:follow.checked?16:3;y:3;width:14;height:14;radius:7;color:"#f2eff9";Behavior on x{NumberAnimation{duration:240;easing.type:Easing.OutCubic}}}
-                            }
-                        }
-                        Text{ visible:!followPause.running; textFormat: Text.PlainText;text:"Следовать за записью";color:"#b6b6bd";font.family:"Onest";font.pixelSize:12;Layout.fillWidth:true}
-                        PButton {
-                            id: resumeFollow
-                            objectName: "transcriptFollowResume"
-                            visible: followPause.running
-                            text: "Автопрокрутка"
-                            hint: "Вернуться к текущей фразе сейчас"
-                            Accessible.name: transcript.showFollowCountdown
-                                ? hint + ". Автопрокрутка через " + transcript.followSecondsLeft + " с" : hint
-                            quiet: true
-                            font.pixelSize: 12
-                            leftPadding: 5
-                            rightPadding: 5
-                            implicitWidth: resumeLabel.implicitWidth + countdownMetrics.reservedWidth + leftPadding + rightPadding
-                            implicitHeight: 28
-                            FontMetrics {
-                                id: countdownMetrics
-                                font: resumeFollow.font
-                                readonly property real reservedWidth: advanceWidth(" через 4 с")
-                            }
-                            contentItem: Item {
-                                Row {
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    Text {
-                                        id: resumeLabel
-                                        textFormat: Text.PlainText
-                                        text: resumeFollow.text
-                                        font: resumeFollow.font
-                                        color: "#eeeef0"
-                                    }
-                                    Text {
-                                        objectName: "transcriptFollowCountdown"
-                                        textFormat: Text.PlainText
-                                        text: " через " + transcript.followSecondsLeft + " с"
-                                        font: resumeFollow.font
-                                        color: "#b6b6bd"
-                                        opacity: transcript.showFollowCountdown && !transcript.manuallyScrolling ? 1 : 0
-                                        Behavior on opacity {
-                                            NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
-                                        }
-                                    }
-                                }
-                            }
-                            onClicked: {
-                                transcript.cancelFlick()
-                                transcript.resumeFollowing()
-                            }
-                        }
-                        Item { visible: followPause.running; Layout.fillWidth: true }
-                        PButton{objectName:"previousResult";iconName:"chevron-left";implicitWidth:36;hint:root.hasQuery?"Предыдущий результат · Shift+Enter":"Предыдущая фраза";enabled:root.hasQuery?root.resultsCurrent&&s.searchCount>0:bridge.rows.length>0;onClicked:bridge.navigateTranscript(-1)}
-                        PButton{objectName:"nextResult";iconName:"chevron-right";implicitWidth:36;hint:root.hasQuery?"Следующий результат · Enter":"Следующая фраза";enabled:root.hasQuery?root.resultsCurrent&&s.searchCount>0:bridge.rows.length>0;onClicked:bridge.navigateTranscript(1)}
-                        PButton {
-                            objectName: "saveTranscript"
-                            visible: s.transcriptReady && s.operation !== "transcribe" && transcript.count > 0
-                            enabled: !s.satRefining
-                            circular: true
-                            iconName: "download"
-                            hint: "Сохранить расшифровку"
-                            Layout.leftMargin: 3
-                            onClicked: bridge.exportTranscript()
-                        }
+                    TranscriptToolbar {
+                        id: transcriptToolbar
+                        parent: transcript
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 12
+                        width: implicitWidth
+                        height: implicitHeight
+                        z: 3
+                        visible: transcript.visible && transcript.count > 0
+                        navigationEnabled: root.hasQuery ? root.resultsCurrent && s.searchCount > 0 : transcript.count > 0
+                        searching: root.hasQuery
+                        showScroll: !root.hasQuery && transcript.count > 0
+                        automatic: s.transcriptAutoScroll
+                        atBottom: transcript.edgePointsUp
+                        canJump: transcript.hasOverflow || transcript.canPin || transcript.tailPinned
+                        willPin: transcript.canPin && !transcript.edgePointsUp
+                        countdownVisible: root.followPlayback && transcript.showFollowCountdown
+                            && !transcript.manuallyScrolling
+                        remaining: transcript.followRemaining
+                        showSave: s.transcriptReady && s.operation !== "transcribe" && transcript.count > 0
+                        canSave: !s.satRefining
+                        onNavigate: direction => bridge.navigateTranscript(direction)
+                        onAutomaticToggled: value => transcript.configureScrolling(value)
+                        onEdgeRequested: transcript.navigateToTranscriptEdge()
+                        onSaveRequested: bridge.exportTranscript()
                     }
                 }
             }

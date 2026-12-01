@@ -14,6 +14,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 import shiboken6
 
+from player import models
 from player.controller import Controller
 from player.storage import Store
 from player.jobs import check_cancel
@@ -72,15 +73,15 @@ def test_first_run_download_recovery_optional_ollama_and_first_file(tmp_path,mon
         QTest.mouseRelease(w, Qt.LeftButton, Qt.NoModifier, right)
         assert divider.property('value') > 0.75
         assert not c.state['satDownloading'] and not c.state['satEnabled']
-        assert find('downloadSpeechModel').property('text')=='Скачать модель · 225 МБ'
+        assert find('downloadSpeechModel').property('text')=='Скачать модель · 242 МБ'
         def failed(*a):raise URLError('offline')
         monkeypatch.setattr('player.controller.models.download',failed)
         click('downloadSpeechModel');wait(lambda:not c.state['setupBusy'])
         assert 'интернет' in c.state['setupError'] and find('downloadSpeechModel').property('text')=='Повторить загрузку'
         def pause(root,cancel,progress):
-            folder=root/'models/gigaam-v3';folder.mkdir(parents=True,exist_ok=True)
+            folder=root/'models'/models.ASR_DIRECTORY;folder.mkdir(parents=True,exist_ok=True)
             (folder/'model.int8.onnx.part').write_bytes(b'partial')
-            progress(dict(fraction=.4,bytes=100,total=225000000,speed=1e6,label='Загрузка'))
+            progress(dict(fraction=.4,bytes=100,total=242000000,speed=1e6,label='Загрузка'))
             cancel.wait(2);check_cancel(cancel)
         monkeypatch.setattr('player.controller.models.download',pause)
         click('downloadSpeechModel');wait(lambda:c.state['setupBytes']==100)
@@ -89,9 +90,10 @@ def test_first_run_download_recovery_optional_ollama_and_first_file(tmp_path,mon
         assert find('downloadSpeechModel').property('text')=='Продолжить загрузку'
         def ready(root,cancel,progress):
             progress(dict(label='Проверяем целостность модели…'))
-            return dict(path=str(root/'models/gigaam-v3'))
+            return dict(path=str(root/'models'/models.ASR_DIRECTORY))
         monkeypatch.setattr('player.controller.models.download',ready)
         click('downloadSpeechModel');wait(lambda:c.state['asrReady'])
+        assert c.state['asrVersion'] == 'v4'
         assert Store(tmp_path).settings['asr_path']
         sat_installed = Event()
         monkeypatch.setattr('player.controller.models.sat_installed', lambda root: sat_installed.is_set())
@@ -127,8 +129,16 @@ def test_first_run_download_recovery_optional_ollama_and_first_file(tmp_path,mon
         assert c.state['step']==2 and c.state['onboarding']
         click('onboardingContinue')
         assert opened and not c.state['onboarding'] and Store(tmp_path).settings['onboarded']
+        c.update(asrVersion="v3")
+        QTest.qWait(30)
+        assert find("speechUpgradeNotice").isVisible()
+        click("keepSpeechModel")
+        assert not find("speechUpgradeNotice").isVisible() and c.state["asrReady"]
+        c.settings()
+        assert c.state["settingsOpen"] and c.state["asrVersion"] == "v3"
         restarted=Controller(Store(tmp_path))
         assert not restarted.state['onboarding']
+        assert restarted.state["gigaamV4OfferDismissed"]
         restarted.shutdown()
     finally:
         c.shutdown()

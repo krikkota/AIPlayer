@@ -12,9 +12,18 @@ from PySide6.QtCore import QLockFile
 
 from .jobs import check_cancel
 
-REVISION = "322c3b29492673eb7d0b434bfa9dfb8653e34d02"
-BASE = f"https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/{REVISION}/"
+ASR_DIRECTORY = "gigaam-v4"
+LEGACY_ASR_DIRECTORY = "gigaam-v3"
+ASR_DOWNLOAD_LOCK = "gigaam-download.lock"
+BASE = ("https://huggingface.co/ai-babai/gigaam-v4-onnx/resolve/"
+        "d39e2a200f596315acef7003d246b65a73e9a327/ctc-e2e/")
 FILES = {
+    "model.int8.onnx": ("model.int8.onnx", 242080937,
+                        "0f61ec8ca69517cb68e24531c5000053b80ab84cf7071cc294571edfae493462"),
+    "tokens.txt": ("tokens.txt", 843,
+                   "c6a37fab667d53c37e66835c90083808daa116c3993c5e93ce518b5a3896de6e"),
+}
+V3_FILES = {
     "model.int8.onnx": ("v3_e2e_ctc.int8.onnx", 224893347,
                         "2e3fcb7a7b66030336fd10c2fcfb033bd1dc7e1bf238fe5cfd83b1d0cfc9d28e"),
     "vocab.txt": ("v3_e2e_ctc_vocab.txt", 2007,
@@ -64,7 +73,7 @@ class HTTPSRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def download_status(root: Path):
-    folder = root / "models" / "gigaam-v3"
+    folder = root / "models" / ASR_DIRECTORY
     partial = sum(min((folder/f"{name}.part").stat().st_size, spec[1])
                   for name, spec in FILES.items()
                   if (folder/f"{name}.part").is_file() and not (folder/f"{name}.part").is_symlink())
@@ -82,9 +91,10 @@ def digest_file(path: Path, cancel=None) -> str:
     return result.hexdigest()
 
 
-def resolve_files(folder: Path):
+def resolve_files(folder: Path, specs=None):
+    specs = FILES if specs is None else specs
     result = {}
-    for name, (remote, size, sha) in FILES.items():
+    for name, (remote, size, _) in specs.items():
         file = folder / name
         if not file.is_file():
             file = folder / remote
@@ -94,32 +104,68 @@ def resolve_files(folder: Path):
     return result
 
 
-def verify(folder: Path, cancel=None) -> bool:
-    files = resolve_files(folder)
-    return bool(files and all(digest_file(files[name], cancel) == info[2]
-                              for name, info in FILES.items()))
+def verified_model(folder: Path, cancel=None, version=None):
+    for label, specs in (("v4", FILES), ("v3", V3_FILES)):
+        if version is not None and version != label:
+            continue
+        files = resolve_files(folder, specs)
+        if files and all(digest_file(files[name], cancel) == info[2]
+                         for name, info in specs.items()):
+            return label, files
+    return "", {}
 
 
 def candidates(root: Path, saved: str):
-    paths = [Path(saved)] if saved else []
-    paths.append(root / "models" / "gigaam-v3")
+    paths = [root / "models" / ASR_DIRECTORY]
+    if saved:
+        paths.append(Path(saved))
+    paths.append(root / "models" / LEGACY_ASR_DIRECTORY)
     if platform.system() == "Darwin":
         paths.extend([Path("/Applications/Voxsyl.app/Contents/Resources/models/gigaam"),
                       Path.home() / "Applications/Voxsyl.app/Contents/Resources/models/gigaam"])
-    # Only known locations and an explicitly selected folder, never a disk scan.
     return list(dict.fromkeys(paths))
 
 
 def discover(root: Path, saved: str, cancel):
-    for folder in candidates(root, saved):
-        check_cancel(cancel)
-        if resolve_files(folder) and verify(folder, cancel):
-            return str(folder)
-    return ""
+    paths = candidates(root, saved)
+    for version in ("v4", "v3"):
+        for folder in paths:
+            check_cancel(cancel)
+            label, _ = verified_model(folder, cancel, version)
+            if label:
+                return str(folder), label
+    return "", ""
 
 
 def download(root: Path, cancel, progress):
-    return _locked_download(root, "gigaam-download.lock", "gigaam-v3", BASE, FILES, cancel, progress)
+    return _locked_download(root, ASR_DOWNLOAD_LOCK, ASR_DIRECTORY, BASE, FILES, cancel, progress)
+
+
+def retire_v3(root: Path, active_model: Path, cancel):
+    """Release disk space used by verified v3 downloads in AIPlayer's own profile."""
+    parent = root / "models"
+    folder = parent / LEGACY_ASR_DIRECTORY
+    if parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        return {}
+    lock = QLockFile(str(parent / ASR_DOWNLOAD_LOCK))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        return {}
+    try:
+        if (active_model.resolve().is_relative_to(folder.resolve())
+                or not verified_model(active_model, cancel, version="v4")[0]):
+            return {}
+        for name, (_, size, digest) in V3_FILES.items():
+            check_cancel(cancel)
+            path = folder / name
+            if (not path.is_symlink() and path.is_file() and path.stat().st_size == size
+                    and digest_file(path, cancel) == digest):
+                path.unlink()
+        if not any(folder.iterdir()):
+            folder.rmdir()
+    finally:
+        lock.unlock()
+    return {}
 
 
 def download_sat(root: Path, cancel, progress):

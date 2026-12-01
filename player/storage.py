@@ -80,7 +80,8 @@ class Store:
         if not isinstance(saved, dict):
             saved = {}
         self.settings = {"onboarded": False, "asr_path": "", "sat_enabled": False, "semantic_model": "",
-                         "semantic_kind": "", "semantic_digest": "", "recent": []}
+                         "semantic_kind": "", "semantic_digest": "", "recent": [],
+                         "transcript_auto_scroll": True, "gigaam_v4_offer_dismissed": False}
         for key, default in self.settings.items():
             value = saved.get(key, default)
             if key == "recent":

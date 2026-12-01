@@ -1,4 +1,4 @@
-"""GigaAM v3 E2E CTC INT8; bounded audio windows with real CTC times."""
+"""GigaAM E2E CTC INT8 with bounded audio windows and word timings."""
 from __future__ import annotations
 
 import gc
@@ -11,7 +11,7 @@ import soundfile as sf
 from onnx_asr.preprocessors.numpy_preprocessor import GigaamPreprocessorNumpy
 
 from .jobs import check_cancel
-from .models import resolve_files, verify
+from .models import verified_model
 
 ort.disable_telemetry_events()
 
@@ -30,20 +30,49 @@ def words_from_ctc(log_probs, vocab, offset: float):
             emitted[-1] = (emitted[-1][0], emitted[-1][1], offset + (frame + 1) * 0.04)
         previous = token
     words = []
+    pieces = []
+    first = last = 0.0
     for token, start, end in emitted:
         if token in ("<unk>", "<blk>", "<blank>"):
             continue
-        begins = token.startswith("▁")
-        text = token.replace("▁", " ")
-        if begins or not words:
-            if text.strip():
-                words.append({"text": text.strip(), "start": max(0, start), "end": end})
-            else:
-                words.append({"text": "", "start": max(0, start), "end": end})
-        else:
-            words[-1]["text"] += text
-            words[-1]["end"] = end
-    return [word for word in words if word["text"].strip()]
+        if token.startswith(("▁", " ")) or not token.strip():
+            if pieces:
+                words.append({"text": "".join(pieces), "start": first, "end": last})
+                pieces = []
+        text = token.lstrip("▁ ")
+        if text:
+            if not pieces:
+                first = max(0, start)
+            pieces.append(text)
+            last = end
+    if pieces:
+        words.append({"text": "".join(pieces), "start": first, "end": last})
+    return words
+
+
+def join_window(words, incoming, boundary, context):
+    """Merge matching words only where their decoded intervals overlap at a seam."""
+    def key(word):
+        return re.sub(r"^\W+|\W+$", "", word["text"]).casefold()
+
+    max_overlap = min(len(words), len(incoming))
+    for size in range(1, max_overlap + 1):
+        if words[-size]["end"] < boundary - context or incoming[size - 1]["start"] > boundary + context:
+            max_overlap = size - 1
+            break
+    for size in range(max_overlap, 0, -1):
+        paired = list(zip(words[-size:], incoming[:size]))
+        if all(key(a) and key(a) == key(b)
+               and min(a["end"], b["end"]) > max(a["start"], b["start"])
+               for a, b in paired):
+            words[-size:] = [
+                {"text": max((a["text"], b["text"]), key=len),
+                 "start": min(a["start"], b["start"]), "end": max(a["end"], b["end"])}
+                for a, b in paired
+            ]
+            words.extend(incoming[size:])
+            return
+    words.extend(incoming)
 
 
 SENTENCE_END = re.compile(r"""[.!?…]["»”’')\]]*$""")
@@ -121,8 +150,8 @@ def regroup_cached_segments(segments):
 
 
 def transcribe(audio_path: Path, model_path: Path, cancel, progress):
-    files = resolve_files(model_path)
-    if not files or not verify(model_path, cancel):
+    version, files = verified_model(model_path, cancel)
+    if not files:
         raise ValueError("Модель GigaAM недоступна. Укажите её в настройках.")
     options = ort.SessionOptions()
     options.intra_op_num_threads = 3
@@ -133,7 +162,8 @@ def transcribe(audio_path: Path, model_path: Path, cancel, progress):
     session = ort.InferenceSession(str(files["model.int8.onnx"]), options,
                                    providers=["CPUExecutionProvider"])
     preprocessor = GigaamPreprocessorNumpy("gigaam_v3")
-    entries = [line.rsplit(" ", 1) for line in files["vocab.txt"].read_text(encoding="utf-8").splitlines()]
+    vocabulary = files["tokens.txt" if version == "v4" else "vocab.txt"]
+    entries = [line.rsplit(" ", 1) for line in vocabulary.read_text(encoding="utf-8").splitlines()]
     vocab = [""] * len(entries)
     for token, index in entries:
         vocab[int(index)] = token
@@ -150,11 +180,15 @@ def transcribe(audio_path: Path, model_path: Path, cancel, progress):
             waveform = audio.read(round((end - start) * 16000), dtype="float32")
             if len(waveform) >= 320 and np.max(np.abs(waveform)) > 0.0001:
                 features, lengths = preprocessor(waveform[None, :], np.array([len(waveform)], dtype=np.int64))
-                outputs = session.run(["log_probs"], {"features": features, "feature_lengths": lengths})[0]
+                inputs = {"features": features, "feature_lengths": lengths}
+                if version == "v4":
+                    outputs, encoded_lengths = session.run(["log_probs", "encoded_lengths"], inputs)
+                    outputs = outputs[:, :int(encoded_lengths[0])]
+                else:
+                    outputs = session.run(["log_probs"], inputs)[0]
                 part = words_from_ctc(outputs, vocab, start)
-                # Each word belongs to one non-overlapping ownership window;
-                # context overlaps improve boundaries without duplicate text.
-                words.extend(w for w in part if core_start <= (w["start"] + w["end"]) / 2 < core_end)
+                owned = [w for w in part if core_start <= (w["start"] + w["end"]) / 2 < core_end]
+                join_window(words, owned, core_start, .6)
             segments = group_words(words)
             progress({"fraction": core_end / max(total, 0.001), "label": "Распознаём речь…",
                       "segments": segments})

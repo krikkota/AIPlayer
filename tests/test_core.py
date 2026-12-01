@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from player.asr import words_from_ctc, group_words, make_segment, regroup_cached_segments
+from player.asr import words_from_ctc, join_window, group_words, make_segment, regroup_cached_segments
 from player.jobs import Cancelled
 from player.models import digest_file, resolve_files
 from player.ollama import Ollama, merge_hits, semantic_search
@@ -21,6 +21,26 @@ def test_ctc_blank_repeat_and_timestamps():
     assert [w["text"] for w in words] == ["да", "да!", "нет"]
     assert words[0]["start"] == 1
     assert words[-1]["start"] == pytest.approx(1.28)
+
+
+def test_ctc_standalone_space_does_not_mark_the_word_start():
+    ids = [0, 1, 2, 0, 3, 4, 5]
+    logits = np.eye(7)[ids][None, :, :]
+    words = words_from_ctc(logits, ["▁", "и", "з", "д", "а", ".", "<blk>"], 1.0)
+    assert [word["text"] for word in words] == ["из", "да."]
+    assert [word["start"] for word in words] == pytest.approx([1.04, 1.16])
+
+
+def test_overlapping_word_is_joined_without_dropping_a_real_repetition():
+    words = [{"text": "спокойным", "start": 19.72, "end": 20.20}]
+    join_window(words, [
+        {"text": "спокойным.", "start": 19.92, "end": 20.32},
+        {"text": "спокойным", "start": 20.40, "end": 20.70},
+    ], 20, .6)
+    assert words == [
+        {"text": "спокойным.", "start": 19.72, "end": 20.32},
+        {"text": "спокойным", "start": 20.40, "end": 20.70},
+    ]
 
 
 def test_phrase_boundaries_keep_pause_and_sentence():

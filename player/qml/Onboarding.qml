@@ -124,7 +124,7 @@ Rectangle {
                                 PButton {
                                     objectName: "downloadSpeechModel"
                                     text: welcome.config.setupError.length ? "Повторить загрузку"
-                                        : welcome.config.setupCanResume ? "Продолжить загрузку" : "Скачать модель · 225 МБ"
+                                        : welcome.config.setupCanResume ? "Продолжить загрузку" : "Скачать модель · " + Math.round(welcome.config.setupTotal / 1e6) + " МБ"
                                     iconName: "download"
                                     primary: true
                                     onClicked: bridge.downloadModel()

@@ -5,7 +5,10 @@ import platform
 import shutil
 import subprocess
 import urllib.error
+from bisect import bisect_right
+from logging import getLogger
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QObject, Property, QThreadPool, QUrl, Signal, Slot, QTimer, Qt
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -19,6 +22,7 @@ from .storage import Store, atomic_json, media_key, read_json, read_transcript
 from .security import local_media_path
 from .search import text_hits, highlighted
 from .transcript import TranscriptModel
+from . import transcript_ink  # Registers the transcript renderer with QML.
 
 
 class Controller(QObject):
@@ -65,14 +69,16 @@ class Controller(QObject):
         self._hits = []
         self._meaning_hits = []
         self._active = -1
+        self._transcript_position = 0.0
         self._selection = (-1, -1)
         self._query = ""
         self._semantic_mode = False
         self._complete = False
         self._state = {"onboarding": not store.settings["onboarded"], "settingsOpen": False,
-            "step": 0, "asrReady": False, "asrChecking": True, "asrPath": "",
+            "step": 0, "asrReady": False, "asrChecking": True, "asrPath": "", "asrVersion": "",
+            "gigaamV4OfferDismissed": store.settings["gigaam_v4_offer_dismissed"],
             "setupBusy": False, "setupLabel": "Проверяем модель…", "setupFraction": -1.0,
-            "setupCanResume": False, "setupBytes": 0, "setupTotal": 224895354, "setupSpeed": 0.0,
+            "setupCanResume": False, "setupBytes": 0, "setupTotal": sum(info[1] for info in models.FILES.values()), "setupSpeed": 0.0,
             "setupPhase": "checking", "ollamaInstalled": self.ollama_installed(),
             "satInstalled": models.sat_installed(store.root), "satEnabled": store.settings["sat_enabled"],
             "satDownloading": False, "satFraction": -1.0, "satDownloadMessage": "",
@@ -81,6 +87,7 @@ class Controller(QObject):
             "selectedModel": store.settings["semantic_model"], "selectedKind": store.settings["semantic_kind"],
             "title": "Плеер", "fileName": "", "status": "Откройте видео или аудио",
             "busy": False, "operation": "", "fraction": -1.0, "error": "", "hasMedia": False,
+            "transcriptAutoScroll": store.settings["transcript_auto_scroll"],
             "transcriptReady": False, "transcriptPartial": False, "searchCount": 0, "searchIndex": -1,
             "searchHint": "", "activeRow": -1, "selectedStart": -1, "selectedEnd": -1,
             "searchPerformed": False, "searchQuery": "", "searchError": "", "videoResolution": "",
@@ -93,6 +100,12 @@ class Controller(QObject):
     @Property("QVariantMap", notify=changed)
     def state(self):
         return self._state
+
+    @Slot(bool)
+    def setTranscriptAutoScroll(self, enabled):
+        if enabled != self._state["transcriptAutoScroll"]:
+            self.store.update(transcript_auto_scroll=enabled)
+            self.update(transcriptAutoScroll=enabled)
 
     @Property("QVariantList", notify=rowsChanged)
     def rows(self):
@@ -132,6 +145,8 @@ class Controller(QObject):
         dimensions()
 
     def update(self, **values):
+        if self._state["operation"] == "transcribe" and values.get("operation", "transcribe") != "transcribe":
+            self._transcript_model.finish_typing()
         models_changed = "models" in values and values["models"] != self._state["models"]
         self._state = {**self._state, **values}
         if models_changed:
@@ -156,6 +171,7 @@ class Controller(QObject):
         if self._operation:
             self._operation.cancel.set()
         generation = self._generation
+        started = monotonic()
         self.update(busy=True, operation=kind, status=label, fraction=-1.0, error="")
         job = None
         def current():
@@ -164,6 +180,8 @@ class Controller(QObject):
             if not current():
                 return
             self._operation = None
+            if kind == "transcribe" and value.get("complete"):
+                self._transcript_model.finish_typing(quick=monotonic() - started < .8)
             self.update(busy=False, operation="", fraction=-1.0)
             if value.get("cancelled"):
                 self.update(status="Операция отменена")
@@ -179,7 +197,7 @@ class Controller(QObject):
                 self._segments = value["segments"]
                 self._complete = False
                 self.update(transcriptReady=False, transcriptPartial=True)
-                self.rebuild_rows()
+                self.rebuild_rows(animate=kind == "transcribe")
                 atomic_json(self.store.cache(self._key, "transcript.json"),
                             {"segments": self._segments, "complete": False})
         def failure(text):
@@ -200,19 +218,21 @@ class Controller(QObject):
         self.update(asrChecking=True, setupPhase="checking", setupLabel="Проверяем модель…", setupError="")
         def result(value):
             self._discovery = None
-            path = value.get("path", "")
+            path, version = value["model"]
             if path:
                 self.store.update(asr_path=path)
-            self.update(asrChecking=False, asrReady=bool(path), asrPath=path,
+            self.update(asrChecking=False, asrReady=bool(path), asrPath=path, asrVersion=version,
                         setupPhase="ready" if path else "missing",
                         setupLabel="Модель готова" if path else "Нужна модель распознавания")
+            if version == "v4":
+                self.retireOldSpeechModel(path)
             if path and self._audio and not self._complete and not self._operation:
                 self.transcribe()
         def failure(text):
             self._discovery = None
             self.update(asrChecking=False, setupPhase="error", setupError=text)
         self._discovery = self.job(
-            lambda cancel, progress: {"path": models.discover(self.store.root, self.store.settings["asr_path"], cancel)},
+            lambda cancel, progress: {"model": models.discover(self.store.root, self.store.settings["asr_path"], cancel)},
             result, error=failure)
 
     @Slot()
@@ -229,19 +249,23 @@ class Controller(QObject):
                 self.update(setupPhase="paused", setupLabel="Проверка остановлена.")
                 return
             self.store.update(asr_path=folder)
-            self.update(asrReady=True, asrPath=folder, setupPhase="ready", setupLabel="Модель готова")
+            self.update(asrReady=True, asrPath=folder, asrVersion=value["version"],
+                        setupPhase="ready", setupLabel="Модель готова")
+            if value["version"] == "v4":
+                self.retireOldSpeechModel(folder)
             if self._audio and not self._complete and not self._operation:
                 self.transcribe()
         def verify(cancel, progress):
-            if not models.verify(Path(folder), cancel):
-                raise ValueError("В папке нет совместимой GigaAM v3 E2E CTC INT8 или файлы повреждены.")
-            return {"path": folder}
+            version, _ = models.verified_model(Path(folder), cancel)
+            if not version:
+                raise ValueError("В этой папке не удалось найти файлы GigaAM.")
+            return {"version": version}
         self._setup_job = self.job(verify, result,
             error=lambda text: self.update(setupBusy=False, setupPhase="error", setupError=text))
 
     @Slot()
     def downloadModel(self):
-        if self._state["setupBusy"] or self._state["asrChecking"] or self._state["asrReady"]:
+        if self._state["setupBusy"] or self._state["asrChecking"] or self._state["asrVersion"] == "v4":
             return
         self.update(setupBusy=True, setupPhase="downloading", setupLabel="Подключаемся…", setupFraction=-1.0, setupError="", setupSpeed=0.0)
         def result(value):
@@ -250,7 +274,9 @@ class Controller(QObject):
                 self.update(setupPhase="paused", setupLabel="Загрузка приостановлена. Можно продолжить с того же места.")
                 return
             self.store.update(asr_path=value["path"])
-            self.update(asrReady=True, asrPath=value["path"], setupPhase="ready", setupLabel="Модель готова", setupFraction=1.0)
+            self.update(asrReady=True, asrPath=value["path"], asrVersion="v4",
+                        setupPhase="ready", setupLabel="Модель готова", setupFraction=1.0)
+            self.retireOldSpeechModel(value["path"])
             if self._audio and not self._complete and not self._operation:
                 self.transcribe()
         def download(cancel, progress):
@@ -267,6 +293,25 @@ class Controller(QObject):
         self._setup_job = self.job(download, result, progress,
             lambda text: self.update(setupBusy=False, setupPhase="error", setupError=text,
                                      **models.download_status(self.store.root)))
+
+    def retireOldSpeechModel(self, active_path):
+        if not (self.store.root / "models" / models.LEGACY_ASR_DIRECTORY).is_dir():
+            return
+        self.job(lambda cancel, _: models.retire_v3(self.store.root, Path(active_path), cancel),
+                 lambda _: None, error=lambda message: getLogger(__name__).warning(
+                     "Could not remove retired GigaAM files: %s", message))
+
+    @Slot()
+    def upgradeSpeechModel(self):
+        if self._state["asrChecking"] or self._state["setupBusy"] or self._state["asrVersion"] != "v3":
+            return
+        self.update(settingsOpen=True, step=0)
+        self.downloadModel()
+
+    @Slot()
+    def dismissSpeechUpgrade(self):
+        self.store.update(gigaam_v4_offer_dismissed=True)
+        self.update(gigaamV4OfferDismissed=True)
 
     @Slot()
     def cancelSetup(self):
@@ -496,6 +541,7 @@ class Controller(QObject):
         self._hits = []
         self.clearMeaning()
         self._active = -1
+        self._transcript_position = 0.0
         self._selection = (-1, -1)
         self.rebuild_rows(reset=True)
         self._url = QUrl.fromLocalFile(str(self._path)).toString()
@@ -543,7 +589,7 @@ class Controller(QObject):
         self.operation("transcribe", lambda cancel, progress: asr.transcribe(audio, folder, cancel, progress),
                        result, "Загружаем GigaAM…", neural=True)
 
-    def rebuild_rows(self, reset=False):
+    def rebuild_rows(self, reset=False, animate=False):
         if self._query:
             index = self._state["searchIndex"]
             previous = self._hits[index] if 0 <= index < len(self._hits) else None
@@ -563,7 +609,7 @@ class Controller(QObject):
                        "richText": highlighted(row["text"],
                             matches.get(i, []) if literal else [], active)}
                       for i, row in enumerate(self._segments)]
-        self._transcript_model.replace(self._rows, reset)
+        self._transcript_model.replace(self._rows, reset, animate)
         self.rowsChanged.emit()
 
     @Slot(str, result=str)
@@ -577,8 +623,16 @@ class Controller(QObject):
         minutes, seconds = divmod(remainder, 60)
         return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes:02}:{seconds:02}"
 
+    @Slot(result=int)
+    def transcriptFollowIndex(self):
+        if not self._segments:
+            return -1
+        index = bisect_right(self._segments, self._transcript_position, key=lambda row: row["start"])
+        return max(0, index - 1)
+
     @Slot(float)
     def updatePosition(self, seconds):
+        self._transcript_position = seconds
         active = next((i for i, row in enumerate(self._segments) if row["start"] <= seconds <= row["end"]), -1)
         if active != self._active:
             self._active = active

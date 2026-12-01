@@ -68,7 +68,7 @@ def artifact(monkeypatch):
 
 def test_download_resumes_only_a_verified_range(monkeypatch,tmp_path):
     payload=artifact(monkeypatch)
-    folder=tmp_path/'models/gigaam-v3';folder.mkdir(parents=True)
+    folder=tmp_path/'models'/models.ASR_DIRECTORY;folder.mkdir(parents=True)
     partial=folder/'model.int8.onnx.part';partial.write_bytes(payload[:8])
     class Opener:
         def open(self,request,timeout):
@@ -89,7 +89,7 @@ def test_bad_download_is_never_published(monkeypatch,tmp_path,kind):
                     else Response(payload+b'extra' if kind=='oversized' else b'x'*len(payload)))
     monkeypatch.setattr(models.urllib.request,'build_opener',lambda *a:Opener())
     with pytest.raises(ValueError):models.download(tmp_path,Event(),lambda _:None)
-    assert not (tmp_path/'models/gigaam-v3/model.int8.onnx').exists()
+    assert not (tmp_path/'models'/models.ASR_DIRECTORY/'model.int8.onnx').exists()
 
 
 def test_cancelled_download_can_be_resumed_without_network(monkeypatch,tmp_path):
@@ -103,14 +103,14 @@ def test_cancelled_download_can_be_resumed_without_network(monkeypatch,tmp_path)
         def open(self,*a,**kw):raise AssertionError('verified partial must not be downloaded twice')
     monkeypatch.setattr(models.urllib.request,'build_opener',lambda *a:NoNetwork())
     models.download(tmp_path,Event(),lambda _:None)
-    assert (tmp_path/'models/gigaam-v3/model.int8.onnx').read_bytes()==payload
+    assert (tmp_path/'models'/models.ASR_DIRECTORY/'model.int8.onnx').read_bytes()==payload
 
 
 @pytest.mark.skipif(os.name=='nt',reason='symbolic links require Windows privileges')
 def test_download_does_not_follow_staging_symlink(monkeypatch,tmp_path):
     artifact(monkeypatch)
     outside=tmp_path/'private';outside.write_text('keep')
-    folder=tmp_path/'models/gigaam-v3';folder.mkdir(parents=True)
+    folder=tmp_path/'models'/models.ASR_DIRECTORY;folder.mkdir(parents=True)
     (folder/'model.int8.onnx.part').symlink_to(outside)
     with pytest.raises(ValueError,match='ссылк'):models.download(tmp_path,Event(),lambda _:None)
     assert outside.read_text()=='keep'
@@ -151,13 +151,45 @@ def test_export_race_does_not_overwrite_another_file(monkeypatch,tmp_path):
 
 def test_model_is_reverified_before_inference(monkeypatch,tmp_path):
     from player import asr
-    monkeypatch.setattr(asr,'resolve_files',lambda _: {'model.int8.onnx':tmp_path/'untrusted.onnx'})
-    monkeypatch.setattr(asr,'verify',lambda *a:False)
+    files = {name: tmp_path / name for name in models.FILES}
+    monkeypatch.setattr(models,'resolve_files',lambda folder, specs: files if specs is models.FILES else None)
+    monkeypatch.setattr(models,'digest_file',lambda *a:'invalid hash')
     calls=[]
     monkeypatch.setattr(asr.ort,'InferenceSession',lambda *a,**kw:calls.append(True))
     with pytest.raises(ValueError,match='Модель'):
         asr.transcribe(tmp_path/'audio.wav',tmp_path,Event(),lambda _:None)
     assert not calls
+
+
+def test_v3_cleanup_requires_verified_v4_and_preserves_other_files(monkeypatch, tmp_path):
+    profile = tmp_path / "profile"
+    v3 = profile / "models" / models.LEGACY_ASR_DIRECTORY
+    v4 = profile / "models" / models.ASR_DIRECTORY
+    external = tmp_path / "shared-model.onnx"
+    v3.mkdir(parents=True)
+    v4.mkdir()
+    external.write_bytes(b"external")
+    (v3 / "model.int8.onnx").write_bytes(b"old")
+    (v3 / "vocab.txt").symlink_to(external)
+    (v3 / "notes.txt").write_text("keep")
+    monkeypatch.setattr(models, "V3_FILES", {
+        "model.int8.onnx": ("old.onnx", 3, hashlib.sha256(b"old").hexdigest()),
+        "vocab.txt": ("old.txt", 8, hashlib.sha256(b"external").hexdigest()),
+    })
+    monkeypatch.setattr(models, "FILES", {
+        "model.int8.onnx": ("model.int8.onnx", 3, hashlib.sha256(b"new").hexdigest()),
+    })
+
+    cancel = Event()
+    (v4 / "model.int8.onnx").write_bytes(b"bad")
+    models.retire_v3(profile, v4, cancel)
+    assert (v3 / "model.int8.onnx").exists()
+    (v4 / "model.int8.onnx").write_bytes(b"new")
+    models.retire_v3(profile, v4, cancel)
+    assert not (v3 / "model.int8.onnx").exists()
+    assert (v4 / "model.int8.onnx").read_bytes() == b"new"
+    assert (v3 / "vocab.txt").is_symlink() and (v3 / "notes.txt").exists()
+    assert external.read_bytes() == b"external"
 
 
 def test_windowed_build_delivers_errors_without_console(monkeypatch):
